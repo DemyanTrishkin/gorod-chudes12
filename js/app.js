@@ -119,8 +119,6 @@
   boot();
 
   function initAdminGate() {
-    const LOGIN_KEY = 'gorod-chudes-admin-session';
-    const PASSWORD_HASH = '78132c2e12b92d1de1acc0f91d7842f17db85cf239a2d7d40b0ace71b54ecb02';
     const login = $('adminLogin');
     const workspace = $('adminWorkspace');
     const form = $('adminLoginForm');
