@@ -2,27 +2,67 @@
   'use strict';
   const KEY = 'gorod-chudes-cms-v3';
   const defaults = window.GOROD_DEFAULTS;
+  const supabase = window.gorodSupabase || null;
   const clone = value => JSON.parse(JSON.stringify(value));
+  function normalizeData(saved) {
+    return {
+      members: Array.isArray(saved?.members) ? saved.members : clone(defaults.members),
+      committees: Array.isArray(saved?.committees) ? saved.committees : clone(defaults.committees),
+      projects: Array.isArray(saved?.projects) ? saved.projects : clone(defaults.projects),
+      gallery: Array.isArray(saved?.gallery) ? saved.gallery : [],
+      settings: {...clone(defaults.settings), ...(saved?.settings || {})}
+    };
+  }
   const $ = id => document.getElementById(id);
   const esc = value => String(value ?? '').replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
   function readData() {
     try {
       const saved = JSON.parse(localStorage.getItem(KEY) || 'null');
       if (!saved) return clone(defaults);
-      return {
-        members: Array.isArray(saved.members) ? saved.members : clone(defaults.members),
-        committees: Array.isArray(saved.committees) ? saved.committees : clone(defaults.committees),
-        projects: Array.isArray(saved.projects) ? saved.projects : clone(defaults.projects),
-        gallery: Array.isArray(saved.gallery) ? saved.gallery : [],
-        settings: {...clone(defaults.settings), ...(saved.settings || {})}
-      };
+      return normalizeData(saved);
     } catch { return clone(defaults); }
   }
   let data = readData();
   function notify(message) { const el=$('adminNotice'); if(el){el.textContent=message;el.hidden=false;} }
-  function save(message='Изменения сохранены в этом браузере.') {
-    try { localStorage.setItem(KEY, JSON.stringify(data)); document.dispatchEvent(new Event('gorod-data-changed')); notify(message); }
-    catch { notify('Не удалось сохранить данные: возможно, переполнено хранилище браузера. Уменьшите изображения или экспортируйте резервную копию.'); }
+  async function save(message='Изменения сохранены.') {
+    try {
+      localStorage.setItem(KEY, JSON.stringify(data));
+      document.dispatchEvent(new Event('gorod-data-changed'));
+    } catch {
+      notify('Не удалось сохранить резервную копию в браузере. Проверьте свободное место.');
+      return;
+    }
+    if (!supabase) { notify('Supabase не подключён: изменения сохранены только в этом браузере.'); return; }
+    const { error } = await supabase.from('site_content').update({
+      data, updated_at: new Date().toISOString()
+    }).eq('id', 1);
+    if (error) {
+      console.error('Supabase save error:', error);
+      notify('Не удалось сохранить изменения в общей базе: ' + error.message);
+      return;
+    }
+    notify(message + ' Изменения опубликованы для всех посетителей.');
+  }
+  async function loadRemoteData() {
+    if (!supabase) return;
+    const { data: row, error } = await supabase.from('site_content').select('data').eq('id', 1).maybeSingle();
+    if (error) { console.warn('Не удалось загрузить данные Supabase:', error.message); return; }
+    if (row && row.data) {
+      data = normalizeData(row.data);
+      try { localStorage.setItem(KEY, JSON.stringify(data)); } catch {}
+    }
+  }
+  function watchRemoteData() {
+    if (!supabase) return;
+    supabase.channel('gorod-chudes-content')
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'site_content', filter: 'id=eq.1' }, payload => {
+        if (payload.new && payload.new.data) {
+          data = normalizeData(payload.new.data);
+          try { localStorage.setItem(KEY, JSON.stringify(data)); } catch {}
+          document.dispatchEvent(new Event('gorod-data-changed'));
+        }
+      })
+      .subscribe();
   }
   function syncImages() {
     const logo=data.settings.logo;
@@ -70,8 +110,13 @@
   document.addEventListener('gorod-data-changed',()=>{data=readData();syncImages();renderHome();renderTeam();renderProjects();});
   if($('menuToggle')) { $('menuToggle').addEventListener('click',()=>{const open=$('mainNav').classList.toggle('open');$('menuToggle').classList.toggle('is-open',open);$('menuToggle').setAttribute('aria-expanded',String(open));$('menuToggle').setAttribute('aria-label',open?'Закрыть меню':'Открыть меню');}); document.querySelectorAll('#mainNav a').forEach(a=>a.addEventListener('click',()=>{$('mainNav').classList.remove('open');$('menuToggle').classList.remove('is-open');$('menuToggle').setAttribute('aria-expanded','false');})); }
   if($('year'))$('year').textContent=new Date().getFullYear();
-  render();
-  if($('adminNotice'))initAdminGate();
+  async function boot() {
+    await loadRemoteData();
+    render();
+    watchRemoteData();
+    if ($('adminNotice')) initAdminGate();
+  }
+  boot();
 
   function initAdminGate() {
     const LOGIN_KEY = 'gorod-chudes-admin-session';
@@ -79,37 +124,62 @@
     const login = $('adminLogin');
     const workspace = $('adminWorkspace');
     const form = $('adminLoginForm');
+    const email = $('adminEmail');
     const password = $('adminPassword');
     const error = $('loginError');
-    const showWorkspace = () => {
-      login.hidden = true;
-      workspace.hidden = false;
-      initAdmin();
-    };
-    if (sessionStorage.getItem(LOGIN_KEY) === 'ok') showWorkspace();
-    form.addEventListener('submit', async event => {
-      event.preventDefault();
-      error.hidden = true;
-      if (!window.crypto || !crypto.subtle) {
-        error.textContent = 'Проверка пароля недоступна в этом браузере. Откройте сайт через HTTPS.';
+    async function isAdmin(user) {
+      if (!supabase || !user) return false;
+      const { data: record, error: checkError } = await supabase
+        .from('admin_users').select('user_id').eq('user_id', user.id).maybeSingle();
+      if (checkError) { console.error('Admin permission check:', checkError); return false; }
+      return !!record;
+    }
+    async function showWorkspace(user) {
+      if (!(await isAdmin(user))) {
+        await supabase.auth.signOut();
+        error.textContent = 'У этой учётной записи нет прав администратора.';
         error.hidden = false;
         return;
       }
-      const bytes = new TextEncoder().encode(password.value);
-      const digest = await crypto.subtle.digest('SHA-256', bytes);
-      const actual = Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, '0')).join('');
-      if (actual === PASSWORD_HASH) {
-        sessionStorage.setItem(LOGIN_KEY, 'ok');
-        password.value = '';
-        showWorkspace();
-      } else {
-        error.textContent = 'Неверный пароль. Попробуйте ещё раз.';
+      login.hidden = true;
+      workspace.hidden = false;
+      initAdmin();
+    }
+    if (supabase) {
+      supabase.auth.getSession().then(({ data: sessionData }) => {
+        if (sessionData.session) showWorkspace(sessionData.session.user);
+      });
+    } else {
+      error.textContent = 'Не удалось подключиться к Supabase. Обновите страницу и попробуйте снова.';
+      error.hidden = false;
+    }
+    form.addEventListener('submit', async event => {
+      event.preventDefault();
+      error.hidden = true;
+      if (!supabase) { error.textContent = 'Сервис входа временно недоступен.'; error.hidden = false; return; }
+      const { data: authData, error: authError } = await supabase.auth.signInWithPassword({
+        email: email.value.trim(), password: password.value
+      });
+      if (authError) {
+        error.textContent = 'Не удалось войти. Проверьте электронную почту и пароль.';
         error.hidden = false;
-        password.select();
+        return;
       }
+      if (!(await isAdmin(authData.user))) {
+        await supabase.auth.signOut();
+        error.textContent = 'У этой учётной записи нет прав администратора.';
+        error.hidden = false;
+        return;
+      }
+      password.value = '';
+      await loadRemoteData();
+      render();
+      login.hidden = true;
+      workspace.hidden = false;
+      initAdmin();
     });
-    $('adminLogout').addEventListener('click', () => {
-      sessionStorage.removeItem(LOGIN_KEY);
+    $('adminLogout').addEventListener('click', async () => {
+      if (supabase) await supabase.auth.signOut();
       workspace.hidden = true;
       login.hidden = false;
       password.value = '';
@@ -125,15 +195,24 @@
     }));
     const makeId=prefix=>prefix+'-'+Date.now()+'-'+Math.random().toString(36).slice(2,7);
     const val=id=>$(id).value.trim();
-    function compressImage(file, callback) {
+    async function compressImage(file, callback) {
       if(!file)return;
       if(!file.type.startsWith('image/')){notify('Выберите файл изображения.');return;}
+      if(!supabase){notify('Для загрузки фотографий необходимо подключение к Supabase.');return;}
       const reader=new FileReader(); reader.onload=()=>{
         const img=new Image(); img.onload=()=>{
           const max=1800,scale=Math.min(1,max/Math.max(img.width,img.height));
           const canvas=document.createElement('canvas');canvas.width=Math.round(img.width*scale);canvas.height=Math.round(img.height*scale);
           canvas.getContext('2d').drawImage(img,0,0,canvas.width,canvas.height);
-          callback(canvas.toDataURL('image/jpeg',.78));
+          canvas.toBlob(async blob=>{
+            if(!blob){notify('Не удалось обработать изображение.');return;}
+            const ext='jpg';
+            const path='uploads/'+Date.now()+'-'+Math.random().toString(36).slice(2,9)+'.'+ext;
+            const {error}=await supabase.storage.from('site-images').upload(path,blob,{contentType:'image/jpeg',upsert:false});
+            if(error){console.error(error);notify('Не удалось загрузить фотографию: '+error.message);return;}
+            const {data:publicData}=supabase.storage.from('site-images').getPublicUrl(path);
+            callback(publicData.publicUrl);
+          },'image/jpeg',.82);
         };img.onerror=()=>notify('Не удалось прочитать изображение.');img.src=reader.result;
       };reader.readAsDataURL(file);
     }
