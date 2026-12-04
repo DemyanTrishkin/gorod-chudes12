@@ -35,7 +35,7 @@
     if (!supabase) { notify('Supabase не подключён: изменения сохранены только в этом браузере.'); return; }
     const { error } = await supabase.from('site_content').update({
       data, updated_at: new Date().toISOString()
-    }).eq('id', 1);
+    }).eq('id', 1).select('id').single();
     if (error) {
       console.error('Supabase save error:', error);
       notify('Не удалось сохранить изменения в общей базе: ' + error.message);
